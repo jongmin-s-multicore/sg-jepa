@@ -1,139 +1,120 @@
-# Semigroup-JEPA
+# SG-JEPA: Datasets and Training
 
-### Latent Dynamics Consistency for Zero-Shot Physics Generalization
+![SG-JEPA training step, drawn unrolled over the 5 rollout steps](assets/sgjepa_pipeline.png)
 
-<p align="center">
-  <b>[ <a href="https://github.com/sg-jepa/sg-jepa">Code</a> |
-  <a href="https://huggingface.co/datasets/sg-jepa/sg-jepa">Checkpoints</a> ]</b>
-</p>
+SG-JEPA training step, drawn unrolled over the 5 rollout steps. The frames are from one generated Arm Catcher Ball training episode (g = 4.37).
 
-<p align="center">
-  <img src="assets/task_overview.jpg" width="96%" alt="The six Semigroup-JEPA tasks">
-</p>
+SG-JEPA ([paper](https://arxiv.org/abs/2609.10464), [project page](https://sg-jepa.github.io)) is LeWorldModel with the law of motion as an input. Each episode has one signed gravity value g. It is appended to the action at every step, so one predictor learns the dynamics over a range of gravity values. The encoder and the predictor are trained together from scratch with a 5-step autoregressive latent rollout loss and SIGReg. One model is trained per task, for 20 epochs.
 
-Semigroup-JEPA is a gravity-conditioned latent world model built on
-LeWorldModel. It concatenates the physical parameter with the controls and
-trains the encoder and temporal predictor with a discounted autoregressive
-latent rollout. SIGReg regularizes the shared latent space without a target
-network.
-
-Across two planar tasks and four 3D prediction or control tasks, the paper
-compares Original LeWM, SG-GRU, SG-SSM, and DINO-WM using state probes and
-diffusion-policy control. It reports 34% lower Approach Ball position error
-than DINO-WM and an increase in Arm Catcher success from 9.5% to 23.3%.
-
-## Installation
-
-Semigroup-JEPA supports Python 3.10 to 3.12 on Linux. Training, evaluation,
-and simulation require an NVIDIA CUDA GPU.
-
-```bash
-git clone https://github.com/sg-jepa/sg-jepa.git
-cd sg-jepa
-uv sync --extra data --extra hub
+```math
+\begin{aligned} \mathcal{L} &= \underbrace{\sum_{k=1}^{K} w_k \lVert \hat{z}_{t+k} - z_{t+k} \rVert_2^2}_{\text{rollout}} + \lambda_{\mathrm{sig}} \, \underbrace{\mathrm{SIGReg}(Z)}_{\text{anti-collapse}}, \qquad w_k = \frac{\gamma^{k-1}}{\sum_{j=1}^{K} \gamma^{j-1}} \\ \hat{z}_{t+k} &= p_\theta\left(z^{\mathrm{roll}}_{t+k-H:t+k-1},\, c_{t+k-H:t+k-1}\right), \qquad c_t = q_\psi([u_t;\, g]), \qquad z_t = \mathrm{enc}(o_t) \end{aligned}
 ```
 
-The reported runs used Python 3.12.13, PyTorch 2.11.0, CUDA 12.8, and B200
-GPUs. The matching package list is in
-[`requirements-paper-cu128.txt`](requirements-paper-cu128.txt):
+The predictor starts from H = 20 encoded frames. It feeds each prediction back into the next 20-frame window, so z^roll is the encoded latent up to t and the prediction after t. All SG-JEPA configs use K = 5 and γ = 0.95. The targets come from the same encoder and receive gradients. There is no stop-gradient or EMA.
 
-```bash
-uv venv --python 3.12.13 .venv-paper
-uv pip sync --index-strategy unsafe-best-match \
-  --python .venv-paper/bin/python requirements-paper-cu128.txt
-uv pip install --python .venv-paper/bin/python --no-deps -e .
-```
+SIGReg keeps the encoded latents close to N(0, I) along 1024 random directions. Its weight λ\_sig is set per task (Training setup). The Original LeWM baseline is the one-step teacher-forced loss with a Transformer predictor. DINO-WM keeps a frozen DINOv2 encoder and trains only the predictor.
 
-## Examples
+## Dataset requirements
 
-[`examples/`](examples/) contains stage-by-stage GPU workflows for Square,
-Franka Basket, and Arm Paddle Ball. `RUN_MODE` defaults to `smoke`; set it to
-`full` for the full-size configurations.
+SG-JEPA can be trained on any offline dataset that meets these conditions.
 
-```bash
-for stage in data world-model probe evaluate; do
-  RUN_MODE=smoke bash examples/square.sh "$stage"
-done
+- Each step has one RGB frame (`pixels`) and one action row (`action`) of fixed size. The action at step t drives the transition from frame t to frame t+1.
+- The physics parameter g is one coordinate of the action and stays constant within an episode. Planar tasks store (Jx, Jz, g), with the impulse nonzero only at t = 0. Approach Ball stores g alone. The arm tasks store (g, Δx, Δy, Δz) plus two paddle angles where the paddle tilts.
+- All action channels, g included, are z-scored with the mean and standard deviation of the training split. The statistics are stored in the checkpoint and in `normalization_stats.json`, and reused for validation, test and evaluation.
+- Episodes are 64 frames at 16 Hz. A rollout training window needs H + K = 25 consecutive frames, a one-step window H + 1 = 21.
+- No rewards or task labels go into the world model. The gravity value of every episode must be known.
+- Out-of-distribution tests need a gravity grid held out from training. Training gravity is drawn from a Gaussian. The test split is a fixed grid that reaches well beyond that range.
+- Probes and prediction metrics need the physical state of every frame (`state`). Planar tasks use the 8-D rigid-body state \[x, z, vx, vz, ϑ, ω, x\_anchor, z\_anchor\].
+- Diffusion policies are trained only on episodes the scripted expert solved.
+- The file is a Lance dataset with one row per frame and JPEG-encoded RGB. The loader is `sg_jepa/data/dataset.py`.
 
-for task in franka_basket arm_paddle_ball; do
-  for stage in data world-model policy; do
-    RUN_MODE=smoke bash "examples/${task}.sh" "$stage"
-  done
-  RUN_MODE=smoke bash "examples/${task}.sh" evaluate 0
-done
-```
+## Training step
 
-The examples share outputs through `EXAMPLE_TAG` and support separate data,
-checkpoint, and MuJoCo Menagerie roots. See
-[`examples/README.md`](examples/README.md) for the environment variables,
-stage interface, resume behavior, and Slurm launcher.
+Each training sample is a window of 25 consecutive frames and their actions. The first 20 frames are the history. The predictor then rolls forward 5 steps on its own predictions, and each prediction is compared with the encoded frame at that step.
 
-## Data
+![One rollout training window: 20 history frames and 5 predicted steps](assets/sgjepa_rollout_window.png)
 
-The six task IDs are `right_triangle`, `square`, `approach_ball`,
-`arm_catcher_ball`, `arm_paddle_ball`, and `franka_basket`. The generators
-write Lance datasets with one row per frame.
+Step k uses a window of the last 20 latents, where the latents after frame 20 are the predictions of the earlier steps. The weights are w\_k = 0.95^(k−1) / Σ\_j 0.95^(j−1).
 
-```bash
-uv run python -m data_generation.generate \
-  --recipe data_generation/recipes/main_text.yaml \
-  --task approach_ball \
-  --split train \
-  --output /path/to/approach_train
-```
+- Windows start at every frame, so a 64-frame episode gives 40 rollout windows (44 one-step windows).
+- The encoder is a ViT-Tiny (12 layers, 3 heads, width 192) with 8×8 patches at 128 px and 16×16 patches at 256 px. Its CLS token goes through a one-hidden-layer projector to z ∈ R^256.
+- The action row \[u\_t; g\] goes through the action encoder (a temporal convolution and a SiLU MLP) to c\_t ∈ R^256.
+- The GRU predictor has 3 residual layers of width 512, MLP width 2048 and dropout 0.1. The action embedding is concatenated at every layer. The SSM variant replaces each GRU with a Mamba/S6-style block.
+- SIGReg is computed on encoded latents only, with 1024 random projections and 17 knots.
+- Frames are normalized with ImageNet statistics at their stored size. DINO-WM resizes them to 112×112 for DINOv2 ViT-S/14 and predicts the next 8×8 grid of patch tokens.
 
-See [`data_generation/README.md`](data_generation/README.md) for recipes and
-robot assets, and [`data/README.md`](data/README.md) for the dataset schema.
+## Training setup
 
-## Training and evaluation
+All SG-JEPA models share the optimizer, the rollout and the epoch count. The image size, the batch layout and λ\_sig change per task family.
 
-| Entry point | Purpose |
-|---|---|
-| `train.py` | Train Original LeWM, SG-GRU, SG-SSM, or DINO-WM |
-| `train_probe.py` | Train the MLP state probe, including planar symmetry targets |
-| `train_policy.py` | Train a diffusion policy on a frozen encoder |
-| `evaluate_prediction.py` | Evaluate probe rollouts |
-| `evaluate_control.py` | Run closed-loop Franka, Paddle, or Catcher control |
+| Item | Value |
+| --- | --- |
+| Model | ViT-Tiny encoder + projector and a GRU or SSM predictor. 22.25M parameters at 128 px, 22.36M at 256 px (GRU) |
+| Optimizer | Muon for every 2-D tensor (lr 1e-4, Nesterov momentum 0.95, 5 Newton–Schulz steps, scale 0.4). AdamW for the rest (lr 5e-5, weight decay 1e-3) |
+| LR schedule | Warmup over 1 epoch, then cosine decay from 80% of training to 0.1×, in 3 of 15 configs. Constant in the other 12 |
+| Batch, precision | 64 for planar, Paddle and Franka. 32 with 2-step gradient accumulation for Approach and Catcher. bf16, gradient clipping 1.0 |
+| Epochs | 20, and the epoch-20 checkpoint is reported |
+| Steps per epoch | 4,500 for rollout models, 4,950 for Original LeWM, 9,900 for DINO-WM (7,200 training episodes) |
+| λ\_sig | 0.72 planar and Paddle, 0.18 Approach and Catcher, 0.09 Franka and Original LeWM |
+| Validation split | 10% of the 8,000 training episodes |
+| DINO-WM | Predictor only (20.40M). AdamW lr 5e-4, weight decay 1e-2, batch 32, constant LR |
 
-Model configurations live in [`configs/`](configs/); the example policy
-configs are under [`examples/configs/`](examples/configs/). Use `--help` on an
-entry point for its direct CLI. The trainers support validation, checkpoints,
-and resume. Policy training filters successful demonstrations and uses a
-warmup and cosine learning-rate schedule with EMA validation. Evaluation
-writes JSON and CSV reports without plotting.
+- LR schedule: only the Square GRU, Franka and Paddle configs set `lr_schedule: warmup_cosine_cooldown` and `num_workers: 8`. These are the three models with released checkpoints. The other 12 configs fall back to the code defaults, a constant learning rate and no DataLoader workers. The paper does not state the schedule.
+- DataLoader: with no workers the training process reads, decodes and normalizes each batch while the GPU waits. On a 32-core machine an Approach batch takes 0.62 s with no workers and 0.37 s with 4. Adding `train.num_workers` to a config changes it, and `--resume` refuses a checkpoint whose config differs.
+- Memory: batch 64 at 128 px uses 39.7 GB for the GRU model, so the paper batch does not fit a 24 GB GPU. DINO-WM uses 7.8 GB.
+- DINO-WM stability: the Right Triangle DINO-WM diverged at step 179,913 of 198,000 (epoch 19) with the paper settings. The training loss went from 0.047 to above 1. Resuming from epoch 18 with the same or a shuffled batch order diverged again within 40 steps of the same point.
 
-DINO-WM uses a frozen DINOv2 ViT-S/14. Provision the pinned source and weights
-once:
+## Datasets
 
-```bash
-uv run python -c \
-  'from sg_jepa.baselines import provision_dinov2_artifact; provision_dinov2_artifact("artifacts/dinov2-vits14")'
-```
+The datasets are not released. They are generated with MuJoCo by `python -m data_generation.generate --recipe data_generation/recipes/main_text.yaml --task <task> --split all --menagerie-root outputs/menagerie_assets --output <dir>`. Every task has 8,000 training episodes of 64 frames at 16 Hz.
 
-[`notebooks/approach_rollout.ipynb`](notebooks/approach_rollout.ipynb) shows
-how to load an Approach model and probe and inspect rollout metrics.
+| Dataset | Role | RGB | Action | State record | Training gravity | Test split | Size here |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Square | Prediction | 128×128 | (Jx, Jz, g) | Rigid body (8) | max(N(4, 0.5²), 0.1) | 25 values from −2 to 10, 1,600 each. Metrics use a 5,000-episode manifest, 200 per value | 2.5 GB |
+| Right Triangle | Prediction | 128×128 | (Jx, Jz, g) | Rigid body (8) | max(N(4, 0.5²), 0.1) | Same as Square | 2.3 GB |
+| Approach Ball | Prediction | 256×256 | g | Ball (16) | max(N(9.8, 2²), 0) | 1,600 over 25 values: 0 to 20, plus 0.62, 1.63, 3.72, 8.87 | 14 GB |
+| Arm Catcher Ball | Control | 256×256 | (g, Δx, Δy, Δz) | Ball (16), catcher (9), Z1 arm (18) | max(N(4, 0.5²), 0.1) | 1,600 over 23 values from −1 to 10 | 18 GB |
+| Arm Paddle Ball | Control | 256×256 | (g, Δx, Δy, Δz, ϕ, θ) | Ball (16), paddle (9), Z1 arm (18) | max(N(9.8, 2²), 0) | 1,600 over the Approach Ball values | 2.4 GB (test only) |
+| Franka Paddle-to-Basket | Control | 256×256 | (g, Δx, Δy, Δz, ϕ, θ) | Ball (16), paddle (9), Panda arm (21), basket (6) | max(N(9.8, 2²), 0) | 5,000 over the Approach Ball values, 200 each | 4.2 GB (test only) |
 
-## Checkpoints
+The planar recipe writes 48,000 episodes at paper scale (8,000 training, 40,000 test). Training and the headline metrics need only the training episodes and the 5,000 episodes in `data_generation/manifests/planar_test_gstrat200_seed42.json`. The sizes in the table are for those 13,000. The paper's Pentagon and House datasets have no training config here.
 
-Artifact IDs and revisions are recorded in
-[`sg_jepa/pretrained.json`](sg_jepa/pretrained.json). The files are organized
-under one Hugging Face dataset repository at
-[`sg-jepa/sg-jepa`](https://huggingface.co/datasets/sg-jepa/sg-jepa). This
-repository contains checkpoints, not trajectory data. Downloads are pinned to
-commit `a0345d0101f99251029fdbe7991b73c5ff763328`. DINOv2 is referenced from its
-pinned upstream revision rather than mirrored here. The upload contains eight
-inference-only safetensors with JSON sidecars; optimizer and RNG state are
-excluded.
+Every generated manifest is marked `qualitative_reproduction`. The released Square checkpoint reproduces Table 8 to three decimals on the regenerated planar test data. The released Franka and Paddle policies land within 0.4 percentage points of the paper on the regenerated test episodes. Approach Ball and Arm Catcher Ball have no released checkpoint to check against.
 
-```python
-from sg_jepa.hub import load_policy, load_pretrained, load_probe
+The generator does not set `DEMO_MUJOCO_ARM_CATCHER_WALL_EMISSION`, so Arm Catcher Ball walls are rendered with the renderer default 0.0. The Catcher evaluation environment renders them at 0.34. At the same simulator state the two frames differ by 17.9 on average (0–255), almost all of it on the walls.
 
-model = load_pretrained("square-sg-jepa-gru", device="cuda")
-probe = load_probe("square-sg-jepa-gru", device="cuda")
-policy = load_policy("franka-sg-jepa-gru", device="cuda")
-```
+## Released checkpoints
 
-## Citation
+The authors release eight inference-only checkpoints in the Hugging Face dataset repo [`sg-jepa/sg-jepa`](https://huggingface.co/datasets/sg-jepa/sg-jepa), pinned to revision `a0345d0101f99251029fdbe7991b73c5ff763328` (about 1.39 GB). Each safetensors file has a JSON sidecar with its architecture and SHA-256. There is no optimizer or RNG state and no trajectory data.
+
+| Directory | Checkpoints | Check on regenerated test data (ours / paper) |
+| --- | --- | --- |
+| `square/` | SG-JEPA GRU world model (epoch 20), state probe | Table 8 rollout errors equal to three decimals, e.g. h44 position 1.034 / 1.034 m |
+| `franka-basket/` | SG-JEPA GRU encoder (epoch 20), SG-JEPA policy (EMA, step 300,000), DINO policy (EMA, step 300,000) | Strict entry 30.26 / 30.36 % (SG-JEPA), 27.58 / 27.60 % (DINO), 5 seeds × 5,000 episodes |
+| `arm-paddle/` | SG-JEPA GRU encoder (epoch 20), SG-JEPA policy (EMA, step 300,000), DINO policy (EMA, step 250,000) | Success 23.70 / 23.8 % (SG-JEPA), 17.65 / 17.7 % (DINO), 5 seeds × 1,600 episodes |
+
+Not released: the Approach Ball models, the other planar world models, the Square and Right Triangle DINO-WM predictors, and the Arm Catcher Ball SG-JEPA world model (`CHECKPOINTS.md`). Results for those tasks need training from scratch. The ids and revisions are in `sg_jepa/pretrained.json`, and `sg_jepa.hub` loads them (`load_pretrained`, `load_probe`, `load_policy`).
+
+## Known issues
+
+Four problems in the released code stop or change the evaluation. They were found while reproducing the paper at commit `1b7794b`.
+
+| File | Problem | Effect |
+| --- | --- | --- |
+| `sg_jepa/evaluation/frozen_catcher.py` | `evaluate_control.py` passes `episode_start` and `paper_cohort` for every task, and `run_frozen_catcher_evaluation` takes neither | Arm Catcher Ball evaluation stops with a TypeError |
+| `sg_jepa/envs/catcher.py` | The evaluation environment drives the arm through joint control targets. The generator sets the joints along a smoothstep path and adds a target leash, joint-step and mount-delta limits, a ground bounce and a capture check at every substep, and the task's capture window | Replaying the recorded actions of 12 test episodes the expert solved captures none of them |
+| `sg_jepa/envs/catcher.py` | Walls are rendered with emission 0.34, while the generated data use 0.0 (Datasets) | With the environment fixed, a Catcher SG-JEPA policy trained on generated data captures 2.88 % at 0.34 (5 seeds) and 18.06 % with matched walls (1 seed). The DINO policy captures 5.09 % and 8.50 % (paper 23.3 % and 9.5 %) |
+| `sg_jepa/evaluation/state_probe.py` | The planar DINO-WM evaluation prepends the 20 history frames to the output of `rollout_visual_tokens`, which already starts with them | Predicted steps h1–h20 are history frames. Square DINO-WM h5 position error reads 3.235 m (paper 0.454). Without the extra frames it is 0.408 m |
+
+The Approach Ball evaluation (`sg_jepa/evaluation/frozen_approach.py`) uses the rollout output as it is and is not affected. Training-side notes (schedule, DataLoader workers, DINO-WM stability) are under Training setup.
+
+## References
+
+- Paper: [Semigroup-JEPA: Latent Dynamics Consistency for Zero-Shot Physics Generalization, arXiv 2609.10464 v1](https://arxiv.org/abs/2609.10464) (2026-09-09). Section 2, Appendix B (datasets), C (training details), F (3D results).
+- Code: [sg-jepa/sg-jepa](https://github.com/sg-jepa/sg-jepa), mirrored at [jongmin-s-multicore/sg-jepa](https://github.com/jongmin-s-multicore/sg-jepa) commit `1b7794b`. `train.py`, `sg_jepa/training.py`, `sg_jepa/baselines/training.py`, `configs/train/`, `data_generation/`. Installation, data, training and evaluation commands are in the upstream README.
+- Checkpoints: Hugging Face dataset repo [`sg-jepa/sg-jepa`](https://huggingface.co/datasets/sg-jepa/sg-jepa), revision `a0345d0`.
+- Base model: [LeWorldModel, arXiv 2603.19312](https://arxiv.org/abs/2603.19312) and its data and training notes in [jongmin-s-multicore/le-wm](https://github.com/jongmin-s-multicore/le-wm).
+- License: MIT for project code. DINO-WM, stable-pretraining, DINOv2 and MuJoCo Menagerie terms are in `THIRD_PARTY_NOTICES.md`.
 
 ```bibtex
 @software{semigroup_jepa,
@@ -143,9 +124,3 @@ policy = load_policy("franka-sg-jepa-gru", device="cuda")
   url    = {https://github.com/sg-jepa/sg-jepa}
 }
 ```
-
-## License
-
-Project-owned source is released under the [MIT License](LICENSE). DINO-WM,
-stable-pretraining, DINOv2, and MuJoCo Menagerie attribution and terms are in
-[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
