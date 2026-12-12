@@ -879,7 +879,8 @@ def run_planar_probe_evaluation(
                     tokens.unsqueeze(0), actions.unsqueeze(0), horizon=horizon
                 )[0].float()
             true_sequence = tokens
-            predicted_sequence = torch.cat((tokens[:history], continuation), dim=0)
+            # rollout_visual_tokens returns the history frames followed by the predicted frames.
+            predicted_sequence = torch.cat((tokens[:history], continuation[-horizon:]), dim=0)
         targets = transform_state_targets(episode.state[history : history + horizon], spec).to(
             selected_device
         )

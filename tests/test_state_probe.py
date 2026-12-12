@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import csv
 import math
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
+from sg_jepa.evaluation import state_probe
 from sg_jepa.evaluation.state_probe import (
     ProbeTargetSpec,
     ProbeTrainConfig,
@@ -13,6 +17,7 @@ from sg_jepa.evaluation.state_probe import (
     _planar_metrics,
     fit_state_probe,
     load_state_probe,
+    run_planar_probe_evaluation,
     transform_state_targets,
 )
 
@@ -74,3 +79,70 @@ def test_release_sidecar_is_detected_as_dino() -> None:
     assert _is_dino_config({"kind": "dino_world_model", "architecture": {}})
     assert _is_dino_config({"schema_version": 1, "predictor": {}})
     assert not _is_dino_config({"kind": "world_model", "architecture": {}})
+
+
+def test_planar_dino_evaluation_scores_the_predicted_frames(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    history, horizon = 3, 4
+    spec = ProbeTargetSpec.for_task("square")
+    state = torch.randn(history + horizon, 6, generator=torch.Generator().manual_seed(7))
+    tokens = transform_state_targets(state, spec)[:, None].expand(-1, 2, -1)
+
+    class PerfectWorldModel(torch.nn.Module):
+        # Like DinoWorldModel, return the history frames followed by the predicted frames.
+        def rollout_visual_tokens(self, tokens, actions, *, horizon):
+            return tokens[:, : history + horizon]
+
+    episode = SimpleNamespace(
+        episode_id=0,
+        pixels=None,
+        state=state.numpy(),
+        action=np.zeros((history + horizon, 3)),
+        gravity=[4.0],
+    )
+    store = SimpleNamespace(
+        lengths=[history + horizon],
+        split_id=np.asarray([1]),
+        episode=lambda _index: episode,
+    )
+    probe = SimpleNamespace(
+        target_spec=spec,
+        target_std=torch.ones(spec.output_dim),
+        temporal_window=1,
+        feature_dim=spec.output_dim,
+        predict_features=lambda features: features,
+    )
+    statistics = SimpleNamespace(mean=[0.0] * 3, std=[1.0] * 3, to_dict=dict)
+    replacements = {
+        "load_state_probe": probe,
+        "_load_dino_predictor": (PerfectWorldModel(), SimpleNamespace(history_size=history)),
+        "load_dinov2_encoder": object(),
+        "open_trajectory_store": store,
+        "_action_statistics": (statistics, "fixture"),
+        "_encode_dino": tokens,
+    }
+    for name, value in replacements.items():
+        monkeypatch.setattr(state_probe, name, lambda *_args, value=value, **_kwargs: value)
+    config = tmp_path / "config.yaml"
+    config.write_text("kind: dino_world_model\narchitecture: {}\n")
+    weights = tmp_path / "weights.pt"
+    weights.touch()
+
+    run_planar_probe_evaluation(
+        task="square",
+        method="fixture",
+        config_path=config,
+        checkpoint_path=weights,
+        probe_path=weights,
+        dataset_path=tmp_path,
+        output_dir=tmp_path / "output",
+        device="cpu",
+        dinov2_root=tmp_path,
+        horizon=horizon,
+    )
+
+    with (tmp_path / "output" / "horizon_metrics.csv").open() as handle:
+        rows = [row for row in csv.DictReader(handle) if row["source"] == "predicted"]
+    assert len(rows) == horizon
+    assert all(float(row["target_mse"]) == pytest.approx(0.0, abs=1.0e-10) for row in rows)
