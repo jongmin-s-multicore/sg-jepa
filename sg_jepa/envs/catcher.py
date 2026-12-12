@@ -264,9 +264,26 @@ class ArmCatcherBallEnv:
         self.miss_frame: int | None = None
         self.terminal_reason: str | None = None
         self.latch_offset: list[float] | None = None
-        self.capture_window = 3
+        # Capture, latch and arm settings, read from the scene the same way as in the
+        # generator loop simulate_arm_catcher_ball_scene() (engine/sim_support.py).
+        spec = self.catcher_spec
+        self.capture_window = max(1, int(spec.get("capture_window_frames", 2)))
+        self.ground_z = float(spec.get("ground_z", 0.0))
+        self.max_latch_jump = spec.get("capture_max_latch_jump")
+        self.latch_half_width = float(
+            spec.get("latch_half_width", 0.45 * float(spec["net_half_width"]))
+        )
+        self.latch_half_height = float(
+            spec.get("latch_half_height", 0.45 * float(spec["net_half_height"]))
+        )
+        self.latch_y_min, self.latch_y_max = self.sim.catcher_latch_y_bounds(spec)
+        self.planner_target_leash = [
+            3.0 * value
+            for value in self.sim.arm_catcher_planner_speed_limits(spec, self.control_axes)
+        ]
+        self.max_joint_step = abs(float(spec.get("planner_max_joint_step", 0.30)))
+        self.axis_to_index = {"x": 0, "y": 1, "z": 2}
         self.last_distance = math.nan
-        self.frozen_arm_joint_positions: list[float] | None = None
         self.zero_arm_joint_velocities = [0.0] * len(self.arm_spec["joint_names"])
         self.renderer = self.render.OffscreenRenderer(
             width=self.width,
@@ -457,40 +474,122 @@ class ArmCatcherBallEnv:
             raise RuntimeError(f"simulator reconstruction differs from Lance frame zero: {failed}")
         return errors
 
-    def _freeze_captured_arm_and_ball(self) -> None:
-        if self.frozen_arm_joint_positions is None or self.latch_offset is None:
-            return
-        self.sim.set_arm_ctrl(self.data, self.frozen_arm_joint_positions)
-        self.sim.set_arm_joint_state(
-            self.model,
-            self.data,
-            self.arm_spec,
-            self.frozen_arm_joint_positions,
-            self.zero_arm_joint_velocities,
+    def _mount(self):
+        """Move the catcher to the arm tip, as sync_mount() does in the generator loop."""
+        return self.sim.sync_arm_catcher_mount_for_scene(
+            self.model, self.data, self.catcher_spec, self.arm_spec
         )
-        ee_position, _quat, _velocity, _angular = self._end_effector_state()
+
+    def _latch_candidate(self, ball_position, ee_position):
+        """Same as compute_latch_candidate() in the generator loop."""
+        rel_pos = [float(ball_position[i]) - float(ee_position[i]) for i in range(3)]
+        offset = [
+            self.sim.clip_value(rel_pos[0], -self.latch_half_width, self.latch_half_width),
+            self.sim.clip_value(rel_pos[1], self.latch_y_min, self.latch_y_max),
+            self.sim.clip_value(rel_pos[2], -self.latch_half_height, self.latch_half_height),
+        ]
+        locked = self.sim.clamp_position_above_ground(
+            self.sim.add_vectors(ee_position, offset), self.radius, ground_z=self.ground_z
+        )
+        jump = float(
+            np.linalg.norm(
+                np.asarray(locked, dtype=np.float64)
+                - np.asarray([float(v) for v in ball_position], dtype=np.float64)
+            )
+        )
+        return offset, locked, jump
+
+    def _lock_ball(self, ee_position) -> None:
         self.sim.set_locked_ball_state(
             self.model,
             self.data,
             self.dynamic_spec,
-            self.sim.add_vectors(ee_position, self.latch_offset),
+            self.sim.clamp_position_above_ground(
+                self.sim.add_vectors(ee_position, self.latch_offset),
+                self.radius,
+                ground_z=self.ground_z,
+            ),
             (0.0, 0.0, 0.0),
         )
 
+    def _limit_joint_targets_by_mount_delta(self, current_joints, proposed_joints, current_mount):
+        """Same as limit_joint_targets_by_mount_delta() in the generator loop."""
+        per_frame_max_delta = self.catcher_spec.get("per_frame_max_delta_xyz")
+        if per_frame_max_delta is None:
+            return [float(value) for value in proposed_joints]
+        limits = np.asarray(per_frame_max_delta, dtype=np.float64)
+        mount0 = np.asarray(current_mount, dtype=np.float64)
+        start = np.asarray(current_joints, dtype=np.float64)
+        end = np.asarray(proposed_joints, dtype=np.float64)
+        saved = (
+            self.data.qpos.copy(),
+            self.data.qvel.copy(),
+            self.data.mocap_pos.copy(),
+            self.data.mocap_quat.copy(),
+        )
+
+        def restore() -> None:
+            self.data.qpos[:], self.data.qvel[:] = saved[0], saved[1]
+            self.data.mocap_pos[:], self.data.mocap_quat[:] = saved[2], saved[3]
+            self.sim.mujoco.mj_forward(self.model, self.data)
+
+        def mount_for(beta):
+            joints = (1.0 - beta) * start + beta * end
+            self.sim.set_arm_joint_state(
+                self.model, self.data, self.arm_spec, joints, self.zero_arm_joint_velocities
+            )
+            mount, _ = self._mount()
+            return joints, np.asarray(mount, dtype=np.float64)
+
+        def within(mount) -> bool:
+            return bool(np.all(np.abs(mount - mount0) <= limits + 1.0e-9))
+
+        full_joints, full_mount = mount_for(1.0)
+        if within(full_mount):
+            restore()
+            return [float(value) for value in full_joints]
+        best, low, high = start, 0.0, 1.0
+        for _ in range(12):
+            mid = 0.5 * (low + high)
+            joints, mount = mount_for(mid)
+            if within(mount):
+                best, low = joints, mid
+            else:
+                high = mid
+        restore()
+        return [float(value) for value in best]
+
     def _observe_current(self) -> None:
-        if self.captured:
-            self._freeze_captured_arm_and_ball()
-        ee_position, _quat, ee_velocity, _angular = self._end_effector_state()
-        ball_position, _ball_quat, ball_velocity, _ball_angular = self.sim.body_state(
+        """Run the checks at the start of a generator frame: bounce, catch plane, capture, miss."""
+        ee_position, ee_velocity = self._mount()
+        if self.captured and self.latch_offset is not None:
+            self._lock_ball(ee_position)
+            ee_position, ee_velocity = self._mount()
+        ball_position, _quat, ball_velocity, _angular = self.sim.body_state(
             self.data, self.dynamic_spec["name"]
         )
+        flags = self.sim.contact_flags(self.model, self.data)
+        if (
+            not self.captured
+            and float(ball_position[2]) < self.ground_z + self.radius
+            and self.sim.enforce_ball_ground_bounce(
+                self.model, self.data, self.dynamic_spec, self.radius, ground_z=self.ground_z
+            )
+        ):
+            ball_position, _quat, ball_velocity, _angular = self.sim.body_state(
+                self.data, self.dynamic_spec["name"]
+            )
+            flags = self.sim.contact_flags(self.model, self.data)
+            flags["ball_floor_contact"] = True
         self.last_distance = float(
             np.linalg.norm(np.asarray(ball_position) - np.asarray(ee_position))
         )
-        flags = self.sim.contact_flags(self.model, self.data)
-        rel_y = float(ball_position[1] - ee_position[1])
-        half_depth = 0.5 * float(self.catcher_spec["net_depth"])
-        if rel_y <= half_depth + 0.08:
+        if (
+            self.sim.catcher_reached_front_plane(
+                ball_position, ee_position, self.catcher_spec, self.radius
+            )
+            or flags["ball_catcher_contact"]
+        ):
             self.reached_catch_plane = True
         candidate_caught = (
             self.sim.caught_frame(
@@ -505,34 +604,33 @@ class ArmCatcherBallEnv:
             if not self.missed
             else False
         )
-        recent = [*self.caught_flags, candidate_caught][-self.capture_window :]
         if (
             not self.captured
             and not self.missed
-            and self.sim.has_consecutive_true(recent, self.capture_window)
-        ):
-            rel_pos = [float(ball_position[index] - ee_position[index]) for index in range(3)]
-            half_width = float(self.catcher_spec["net_half_width"])
-            half_height = float(self.catcher_spec["net_half_height"])
-            self.latch_offset = [
-                self.sim.clip_value(rel_pos[0], -0.45 * half_width, 0.45 * half_width),
-                self.sim.clip_value(rel_pos[1], -0.50 * half_depth, 0.25 * half_depth),
-                self.sim.clip_value(rel_pos[2], -0.45 * half_height, 0.45 * half_height),
-            ]
-            self.captured = True
-            self.capture_frame = self.frame_idx
-            self.terminal_reason = self.terminal_reason or "captured"
-            frozen, _velocities = self.sim.arm_joint_state(self.model, self.data, self.arm_spec)
-            self.frozen_arm_joint_positions = [float(value) for value in frozen]
-            self.joint_targets = list(self.frozen_arm_joint_positions)
-            self._freeze_captured_arm_and_ball()
-            ee_position, _quat, _velocity, _angular = self._end_effector_state()
-            self.target_position = self.sim.clip_vector(
-                list(ee_position),
-                self.catcher_spec["workspace_min"],
-                self.catcher_spec["workspace_max"],
+            and self.sim.has_consecutive_true(
+                [*self.caught_flags, candidate_caught][-self.capture_window :],
+                self.capture_window,
             )
-            candidate_caught = True
+        ):
+            offset, _locked, jump = self._latch_candidate(ball_position, ee_position)
+            if self.max_latch_jump is not None and jump > float(self.max_latch_jump):
+                candidate_caught = False
+            else:
+                self.latch_offset = offset
+                self.captured = True
+                self.capture_frame = self.frame_idx
+                self.terminal_reason = self.terminal_reason or "captured"
+                self.joint_targets, _ = self.sim.arm_joint_state(
+                    self.model, self.data, self.arm_spec
+                )
+                self.sim.set_arm_ctrl(self.data, self.joint_targets)
+                self.target_position = self.sim.clip_vector(
+                    list(ee_position),
+                    self.catcher_spec["workspace_min"],
+                    self.catcher_spec["workspace_max"],
+                )
+                self._lock_ball(ee_position)
+                candidate_caught = True
         if not self.captured and not self.missed:
             reason = self.sim.miss_reason(
                 ball_position,
@@ -625,8 +723,17 @@ class ArmCatcherBallEnv:
         return np.asarray(frames[0], dtype=np.uint8)
 
     def step(self, raw_action: Sequence[float]) -> None:
+        """Advance one frame the way simulate_arm_catcher_ball_scene() generates the data.
+
+        ``raw_action[1:]`` is the normalized catcher displacement of the frame. The target moves by
+        that amount and stays within a leash around the catcher. IK gives the joint targets, which
+        are limited per joint and by the catcher displacement per frame. The joints are then set
+        along a smoothstep path over the substeps. At every substep the ball is simulated, bounced
+        off the ground and checked for a capture.
+        """
         if self.terminal:
             return
+        sim, model, data = self.sim, self.model, self.data
         action = np.asarray(raw_action, dtype=np.float32).reshape(4).copy()
         if not np.isfinite(action).all():
             raise ValueError("raw_action must contain four finite values [g,dx,dy,dz]")
@@ -636,38 +743,96 @@ class ArmCatcherBallEnv:
         bounds = self.scene["metadata"].get("normalized_action_bounds", [-1.0, 1.0])
         action[1:] = np.clip(action[1:], float(bounds[0]), float(bounds[1]))
         self.executed_actions.append(action.tolist())
-        if self.captured and self.frozen_arm_joint_positions is not None:
-            for _ in range(self.steps_per_frame):
-                self._freeze_captured_arm_and_ball()
-                self.sim.mujoco.mj_step(self.model, self.data)
-            self.frame_idx += 1
-            self._observe_current()
-            return
-        if not self.missed:
-            physical_delta = [float(value) for value in action[1:] * self.action_scale]
-            self.target_position = self.sim.apply_control_delta(
-                self.target_position,
-                physical_delta,
-                self.control_axes,
-                self.catcher_spec,
-            )
-        current_joints, _velocities = self.sim.arm_joint_state(self.model, self.data, self.arm_spec)
-        saved_qpos = self.data.qpos.copy()
-        saved_qvel = self.data.qvel.copy()
-        self.joint_targets = self.sim.solve_unitree_z1_ik(
-            self.model,
-            self.data,
-            self.arm_spec,
-            self._tip_target_for_mount(self.target_position),
-            current_joints,
-            allow_fallback_seeds=False,
+
+        ee_position, _ee_velocity = self._mount()
+        physical_delta = [float(value) for value in action[1:] * self.action_scale]
+        if self.captured or self.missed:
+            physical_delta = [0.0] * len(physical_delta)
+        self.target_position = sim.apply_control_delta(
+            list(self.target_position), physical_delta, self.control_axes, self.catcher_spec
         )
-        self.data.qpos[:] = saved_qpos
-        self.data.qvel[:] = saved_qvel
-        self.sim.mujoco.mj_forward(self.model, self.data)
-        for _ in range(self.steps_per_frame):
-            self.sim.set_arm_ctrl(self.data, self.joint_targets)
-            self.sim.mujoco.mj_step(self.model, self.data)
+        for index, axis in enumerate(self.control_axes):
+            axis_index = self.axis_to_index[axis]
+            self.target_position[axis_index] = sim.clip_value(
+                self.target_position[axis_index],
+                float(ee_position[axis_index]) - self.planner_target_leash[index],
+                float(ee_position[axis_index]) + self.planner_target_leash[index],
+            )
+        current_joints, _velocities = sim.arm_joint_state(model, data, self.arm_spec)
+        if float(np.linalg.norm(physical_delta)) > 1.0e-9:
+            saved_qpos, saved_qvel = data.qpos.copy(), data.qvel.copy()
+            joint_targets = sim.solve_unitree_z1_ik(
+                model,
+                data,
+                self.arm_spec,
+                self._tip_target_for_mount(self.target_position),
+                current_joints,
+                allow_fallback_seeds=False,
+            )
+            data.qpos[:], data.qvel[:] = saved_qpos, saved_qvel
+            sim.mujoco.mj_forward(model, data)
+            joint_targets = [
+                float(current)
+                + sim.clip_value(
+                    float(target) - float(current), -self.max_joint_step, self.max_joint_step
+                )
+                for current, target in zip(current_joints, joint_targets, strict=False)
+            ]
+            joint_targets = self._limit_joint_targets_by_mount_delta(
+                current_joints, joint_targets, ee_position
+            )
+        else:
+            joint_targets = [float(value) for value in current_joints]
+        self.joint_targets = joint_targets
+        start = np.asarray(current_joints, dtype=np.float64)
+        end = np.asarray(joint_targets, dtype=np.float64)
+        for step_index in range(self.steps_per_frame):
+            beta = sim.smoothstep01((step_index + 1) / max(self.steps_per_frame, 1))
+            sim.set_arm_ctrl(data, joint_targets)
+            sim.set_arm_joint_state(
+                model,
+                data,
+                self.arm_spec,
+                (1.0 - beta) * start + beta * end,
+                self.zero_arm_joint_velocities,
+            )
+            ee_step_position, _ = self._mount()
+            if self.captured:
+                self._lock_ball(ee_step_position)
+                continue
+            sim.mujoco.mj_step(model, data)
+            sim.enforce_ball_ground_bounce(
+                model, data, self.dynamic_spec, self.radius, ground_z=self.ground_z
+            )
+            ee_step_position, ee_step_velocity = self._mount()
+            if self.missed:
+                continue
+            ball_position, _q, ball_velocity, _w = sim.body_state(data, self.dynamic_spec["name"])
+            flags = sim.contact_flags(model, data)
+            if sim.caught_frame(
+                ball_position,
+                ball_velocity,
+                ee_step_position,
+                ee_step_velocity,
+                flags,
+                self.catcher_spec,
+                self.radius,
+            ):
+                offset, locked, jump = self._latch_candidate(ball_position, ee_step_position)
+                if self.max_latch_jump is None or jump <= float(self.max_latch_jump):
+                    self.latch_offset = offset
+                    self.captured = True
+                    self.capture_frame = min(self.frame_idx + 1, self.frames_per_episode - 1)
+                    self.terminal_reason = self.terminal_reason or "captured"
+                    sim.set_locked_ball_state(
+                        model, data, self.dynamic_spec, locked, (0.0, 0.0, 0.0)
+                    )
+        sim.set_arm_joint_state(
+            model, data, self.arm_spec, joint_targets, self.zero_arm_joint_velocities
+        )
+        ee_after, _ = self._mount()
+        if self.captured:
+            self._lock_ball(ee_after)
         self.frame_idx += 1
         self._observe_current()
 
