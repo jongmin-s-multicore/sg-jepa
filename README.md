@@ -4,7 +4,7 @@
 
 SG-JEPA training step, drawn unrolled over the 5 rollout steps. The frames are from one generated Arm Catcher Ball training episode (g = 4.37).
 
-SG-JEPA ([paper](https://arxiv.org/abs/2609.10464), [project page](https://sg-jepa.github.io)) is LeWorldModel with the law of motion as an input. Each episode has one signed gravity value g. It is appended to the action at every step, so one predictor learns the dynamics over a range of gravity values. The encoder and the predictor are trained together from scratch with a 5-step autoregressive latent rollout loss and SIGReg. One model is trained per task, for 20 epochs.
+SG-JEPA ([paper](https://arxiv.org/abs/2609.10464), [project page](https://sg-jepa.github.io)) is LeWorldModel with the law of motion as an input. Each episode has one signed gravity value g. It is appended to the action at every step, so one predictor learns the dynamics over a range of gravity values. The encoder and the predictor are trained together from scratch with a 5-step autoregressive latent rollout loss and SIGReg. One model is trained per task, for 20 epochs. The two baselines, Original LeWM and DINO-WM, are trained on the same action rows, g included.
 
 ```math
 \begin{aligned} \mathcal{L} &= \underbrace{\sum_{k=1}^{K} w_k \lVert \hat{z}_{t+k} - z_{t+k} \rVert_2^2}_{\text{rollout}} + \lambda_{\mathrm{sig}} \, \underbrace{\mathrm{SIGReg}(Z)}_{\text{anti-collapse}}, \qquad w_k = \frac{\gamma^{k-1}}{\sum_{j=1}^{K} \gamma^{j-1}} \\ \hat{z}_{t+k} &= p_\theta\left(z^{\mathrm{roll}}_{t+k-H:t+k-1},\, c_{t+k-H:t+k-1}\right), \qquad c_t = q_\psi([u_t;\, g]), \qquad z_t = \mathrm{enc}(o_t) \end{aligned}
@@ -60,9 +60,9 @@ All SG-JEPA models share the optimizer, the rollout and the epoch count. The ima
 | DINO-WM | Predictor only (20.40M). AdamW lr 5e-4, weight decay 1e-2, batch 32, constant LR |
 
 - LR schedule: only the Square GRU, Franka and Paddle configs set `lr_schedule: warmup_cosine_cooldown` and `num_workers: 8`. These are the three models with released checkpoints. The other 12 configs fall back to the code defaults, a constant learning rate and no DataLoader workers. The paper does not state the schedule.
-- DataLoader: with no workers the training process reads, decodes and normalizes each batch while the GPU waits. On a 32-core machine an Approach batch takes 0.62 s with no workers and 0.37 s with 4. Adding `train.num_workers` to a config changes it, and `--resume` refuses a checkpoint whose config differs.
+- DataLoader: with no workers the training process reads, decodes and normalizes each batch while the GPU waits. On a 16-core (32-thread) CPU an Approach batch takes 0.62 s with no workers and 0.37 s with 4. Adding `train.num_workers` to a config changes it, and `--resume` refuses a checkpoint whose config differs.
 - Memory: batch 64 at 128 px uses 39.7 GB for the GRU model, so the paper batch does not fit a 24 GB GPU. DINO-WM uses 7.8 GB.
-- DINO-WM stability: the Right Triangle DINO-WM diverged at step 179,913 of 198,000 (epoch 19) with the paper settings. The training loss went from 0.047 to above 1. Resuming from epoch 18 with the same or a shuffled batch order diverged again within 40 steps of the same point.
+- DINO-WM stability: the Right Triangle DINO-WM diverged at step 179,913 of 198,000 (epoch 19) with the paper settings. The training loss went from 0.047 to above 1. Resuming from epoch 18 with the same or a shuffled batch order diverged again within 40 steps of the same point. A second training from scratch with the same seed (42) also diverged in epoch 19, at step 178,628.
 
 ## Datasets
 
@@ -92,6 +92,8 @@ The authors release eight inference-only checkpoints in the Hugging Face dataset
 | `square/` | SG-JEPA GRU world model (epoch 20), state probe | Table 8 rollout errors equal to three decimals, e.g. h44 position 1.034 / 1.034 m |
 | `franka-basket/` | SG-JEPA GRU encoder (epoch 20), SG-JEPA policy (EMA, step 300,000), DINO policy (EMA, step 300,000) | Strict entry 30.26 / 30.36 % (SG-JEPA), 27.58 / 27.60 % (DINO), 5 seeds × 5,000 episodes |
 | `arm-paddle/` | SG-JEPA GRU encoder (epoch 20), SG-JEPA policy (EMA, step 300,000), DINO policy (EMA, step 250,000) | Success 23.70 / 23.8 % (SG-JEPA), 17.65 / 17.7 % (DINO), 5 seeds × 1,600 episodes |
+
+The released Paddle policies execute different numbers of actions before they replan. Their sidecars set `execution_horizon` to 4 for SG-JEPA and 8 for DINO, and the evaluation uses these values. The paper states 4 for Arm Paddle Ball. Our DINO success rate was obtained with 8 and matches the paper's.
 
 Not released: the Approach Ball models, the other planar world models, the Square and Right Triangle DINO-WM predictors, and the Arm Catcher Ball SG-JEPA world model (`CHECKPOINTS.md`). Results for those tasks need training from scratch. The ids and revisions are in `sg_jepa/pretrained.json`, and `sg_jepa.hub` loads them (`load_pretrained`, `load_probe`, `load_policy`).
 
