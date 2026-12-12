@@ -38,11 +38,12 @@ def load_catcher_test_tasks(
     dataset_path: str | Path,
     *,
     max_episodes: int,
+    episode_start: int = 0,
 ) -> tuple[Path, list[dict[str, Any]]]:
     """Load frame zero from a bounded held-out Catcher cohort."""
 
-    if max_episodes <= 0:
-        raise ValueError("max_episodes must be positive")
+    if max_episodes <= 0 or episode_start < 0:
+        raise ValueError("max_episodes must be positive and episode_start non-negative")
     try:
         import lance
     except ImportError as exc:  # pragma: no cover - optional dependency guard.
@@ -69,7 +70,7 @@ def load_catcher_test_tasks(
     )
     tasks = table.to_pylist()
     tasks.sort(key=lambda row: int(row["episode_idx"]))
-    selected = tasks[:max_episodes]
+    selected = tasks[episode_start : episode_start + max_episodes]
     if not selected:
         raise ValueError("the Lance dataset contains no held-out frame-zero records")
     for task in selected:
@@ -177,8 +178,10 @@ def run_frozen_catcher_evaluation(
     device: str = "cuda",
     dinov2_root: str | Path | None = None,
     max_episodes: int = 1,
+    episode_start: int = 0,
     seed: int = 42,
     render_size: int = 256,
+    paper_cohort: bool = False,
 ) -> dict[str, Any]:
     """Run a few closed-loop episodes as an integration check, not a paper metric."""
 
@@ -188,7 +191,9 @@ def run_frozen_catcher_evaluation(
     output.mkdir(parents=True, exist_ok=False)
     records_dir = output / "records"
     records_dir.mkdir()
-    dataset, tasks = load_catcher_test_tasks(dataset_path, max_episodes=max_episodes)
+    dataset, tasks = load_catcher_test_tasks(
+        dataset_path, max_episodes=max_episodes, episode_start=episode_start
+    )
     bundle = load_policy_bundle(
         policy_checkpoint,
         policy_config,
@@ -267,10 +272,14 @@ def run_frozen_catcher_evaluation(
     report = {
         "schema_version": 1,
         "kind": "catcher_frozen_checkpoint_qualitative_evaluation",
-        "claim": "qualitative_reproduction",
-        "paper_metric": False,
+        "claim": (
+            "paper_subset_reproduction_attempt" if paper_cohort else "qualitative_reproduction"
+        ),
+        "paper_metric": bool(paper_cohort),
         "exact_reproduction": False,
-        "warning": (
+        "warning": None
+        if paper_cohort
+        else (
             "This bounded cohort validates policy inference and environment execution; "
             "it is not a paper capture-rate estimate."
         ),
@@ -279,6 +288,7 @@ def run_frozen_catcher_evaluation(
         "policy": bundle.provenance(),
         "evaluation": {
             "selected_episodes": len(tasks),
+            "episode_start": episode_start,
             "frames_per_episode": 64,
             "executed_transitions": 63,
             "planning_horizon": bundle.config.action_horizon,
