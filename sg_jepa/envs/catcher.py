@@ -50,7 +50,10 @@ PRODUCTION_ENV = {
     "DEMO_MUJOCO_RENDER_SUPERSAMPLE": "2",
     "DEMO_MUJOCO_RENDER_SOFTEN": "0.14",
     "DEMO_MUJOCO_OPEN_BOX_SHADOW_LIFT": "0.24",
-    "DEMO_MUJOCO_ARM_CATCHER_WALL_EMISSION": "0.34",
+    # Same variable and default as in the data generator, so the walls match the generated data.
+    "DEMO_MUJOCO_ARM_CATCHER_WALL_EMISSION": os.environ.get(
+        "DEMO_MUJOCO_ARM_CATCHER_WALL_EMISSION", "0.0"
+    ),
     "DEMO_MUJOCO_SHARD_EPISODES": "8",
     "DEMO_MUJOCO_RENDER_WORKERS": "1",
 }
