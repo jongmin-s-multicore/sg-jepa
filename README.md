@@ -99,7 +99,7 @@ Not released: the Approach Ball models, the other planar world models, the Squar
 
 ## Known issues
 
-Four problems in the released code stop or change the evaluation. They were found while reproducing the paper at commit `1b7794b`.
+Four problems in the released code stop or change the evaluation. They were found while reproducing the paper at commit `1b7794b`. The code on `main` still has them, and the branch [`hanbin5/eval-fixes`](https://github.com/jongmin-s-multicore/sg-jepa/tree/hanbin5/eval-fixes) fixes them.
 
 | File | Problem | Effect |
 | --- | --- | --- |
