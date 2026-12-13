@@ -1,5 +1,7 @@
 # SG-JEPA: Datasets and Training
 
+This branch fixes the four evaluation problems we found while reproducing the paper. The changes are listed under [Evaluation fixes](#evaluation-fixes). Training and data generation are the same as on `main`.
+
 ![SG-JEPA training step, drawn unrolled over the 5 rollout steps](assets/sgjepa_pipeline.png)
 
 SG-JEPA training step, drawn unrolled over the 5 rollout steps. The frames are from one generated Arm Catcher Ball training episode (g = 4.37).
@@ -81,7 +83,7 @@ The planar recipe writes 48,000 episodes at paper scale (8,000 training, 40,000 
 
 Every generated manifest is marked `qualitative_reproduction`. The released Square checkpoint reproduces Table 8 to three decimals on the regenerated planar test data. The released Franka and Paddle policies land within 0.4 percentage points of the paper on the regenerated test episodes. Approach Ball and Arm Catcher Ball have no released checkpoint to check against.
 
-The generator does not set `DEMO_MUJOCO_ARM_CATCHER_WALL_EMISSION`, so Arm Catcher Ball walls are rendered with the renderer default 0.0. The Catcher evaluation environment renders them at 0.34. At the same simulator state the two frames differ by 17.9 on average (0–255), almost all of it on the walls.
+The generator does not set `DEMO_MUJOCO_ARM_CATCHER_WALL_EMISSION`, so Arm Catcher Ball walls are rendered with the renderer default 0.0. The evaluation environment on `main` renders them at 0.34. At the same simulator state the two frames differ by 17.9 on average (0–255), almost all of it on the walls. On this branch the evaluation uses the same default as the generator, and the difference is 1.8.
 
 ## Released checkpoints
 
@@ -97,18 +99,24 @@ The released Paddle policies execute different numbers of actions before they re
 
 Not released: the Approach Ball models, the other planar world models, the Square and Right Triangle DINO-WM predictors, and the Arm Catcher Ball SG-JEPA world model (`CHECKPOINTS.md`). Results for those tasks need training from scratch. The ids and revisions are in `sg_jepa/pretrained.json`, and `sg_jepa.hub` loads them (`load_pretrained`, `load_probe`, `load_policy`).
 
-## Known issues
+## Evaluation fixes
 
-Four problems in the released code stop or change the evaluation. They were found while reproducing the paper at commit `1b7794b`.
+The released code (commit `1b7794b`), which is also the code on `main`, has four problems that stop or change the evaluation. This branch fixes them.
 
-| File | Problem | Effect |
+| File | Problem on `main` | On this branch |
 | --- | --- | --- |
-| `sg_jepa/evaluation/frozen_catcher.py` | `evaluate_control.py` passes `episode_start` and `paper_cohort` for every task, and `run_frozen_catcher_evaluation` takes neither | Arm Catcher Ball evaluation stops with a TypeError |
-| `sg_jepa/envs/catcher.py` | The evaluation environment drives the arm through joint control targets. The generator sets the joints along a smoothstep path and adds a target leash, joint-step and mount-delta limits, a ground bounce and a capture check at every substep, and the task's capture window | Replaying the recorded actions of 12 test episodes the expert solved captures none of them |
-| `sg_jepa/envs/catcher.py` | Walls are rendered with emission 0.34, while the generated data use 0.0 (Datasets) | With the environment fixed, a Catcher SG-JEPA policy trained on generated data captures 2.88 % at 0.34 (5 seeds) and 18.06 % with matched walls (1 seed). The DINO policy captures 5.09 % and 8.50 % (paper 23.3 % and 9.5 %) |
-| `sg_jepa/evaluation/state_probe.py` | The planar DINO-WM evaluation prepends the 20 history frames to the output of `rollout_visual_tokens`, which already starts with them | Predicted steps h1–h20 are history frames. Square DINO-WM h5 position error reads 3.235 m (paper 0.454). Without the extra frames it is 0.408 m |
+| `sg_jepa/evaluation/frozen_catcher.py` | `evaluate_control.py` passes `episode_start` and `paper_cohort` for every task, and `run_frozen_catcher_evaluation` takes neither. Arm Catcher Ball evaluation stops with a TypeError | The function takes both, as the Franka and Paddle evaluations do |
+| `sg_jepa/envs/catcher.py` | The evaluation environment drives the arm through joint control targets, unlike the data generator. Replaying the recorded actions of 12 test episodes the expert solved captures none of them | Each step follows the generator loop `simulate_arm_catcher_ball_scene`. The joints are set along a smoothstep path, with the generator's target leash, joint-step and displacement limits, ground bounce, capture window and capture check at every substep. The replay captures 64 of 64 episodes the expert solved, 63 of them at the recorded frame, and 0 of 12 it failed |
+| `sg_jepa/envs/catcher.py` | Walls are rendered with emission 0.34, while the generated data use 0.0 (Datasets) | The evaluation reads `DEMO_MUJOCO_ARM_CATCHER_WALL_EMISSION` with the generator's default 0.0. Our policies, trained on generated data, capture 18.06 % (SG-JEPA) and 8.50 % (DINO) with 1 seed. With the variable set to 0.34 they capture 2.88 % and 5.09 % (5 seeds). The paper reports 23.3 % and 9.5 % |
+| `sg_jepa/evaluation/state_probe.py` | The planar DINO-WM evaluation prepends the 20 history frames to the output of `rollout_visual_tokens`, which already starts with them. Predicted steps h1–h20 are history frames, and the Square DINO-WM h5 position error reads 3.235 m (paper 0.454) | Only the predicted frames are scored. The h5 position error is 0.408 m |
 
-The Approach Ball evaluation (`sg_jepa/evaluation/frozen_approach.py`) uses the rollout output as it is and is not affected. Training-side notes (schedule, DataLoader workers, DINO-WM stability) are under Training setup.
+The replay check needs the generated Arm Catcher Ball data and the Unitree Z1 assets:
+
+```bash
+python scripts/check_catcher_replay.py --data <dir> --menagerie-root outputs/menagerie_assets
+```
+
+`tests/test_evaluate_control.py` and `tests/test_state_probe.py` cover the first and the last fix. The Approach Ball evaluation (`sg_jepa/evaluation/frozen_approach.py`) uses the rollout output as it is and is not affected. Training-side notes (schedule, DataLoader workers, DINO-WM stability) are under Training setup.
 
 ## References
 
